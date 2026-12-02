@@ -8,6 +8,7 @@ import {
   triggerSync,
   validateConnection,
   validateCredentials,
+  previewDatabaseRows,
   listRedmineProjects,
   listResources,
   resolveResourceAncestors,
@@ -31,6 +32,24 @@ const emit = defineEmits<{ saved: [] }>()
 const { t } = useI18n()
 
 const isEdit = computed(() => !!props.dataSource)
+const isDatabaseDictionary = (type: string) => type === 'postgres_dictionary' || type === 'mysql_dictionary'
+const isDatabaseRows = (type: string) => type === 'postgres_database' || type === 'mysql_database'
+const isDatabaseSource = (type: string) => isDatabaseDictionary(type) || isDatabaseRows(type)
+type DatabaseEngine = 'postgres' | 'mysql'
+type DatabaseMode = 'rows' | 'dictionary'
+const unifiedDatabase = ref(false)
+const databaseEngine = ref<DatabaseEngine>('postgres')
+const databaseMode = ref<DatabaseMode>('rows')
+const databaseChoiceUpdating = ref(false)
+const databaseQueryEnabled = ref(true)
+const databaseSyncEnabled = ref(true)
+const databaseQueryTables = ref<string[]>([])
+const databaseSyncTables = ref<string[]>([])
+const trackedDatabaseTables = ref<string[]>([])
+const isUnifiedDatabase = computed(() => unifiedDatabase.value)
+const unifiedDatabaseType = computed(() =>
+  `${databaseEngine.value === 'postgres' ? 'postgres' : 'mysql'}_${databaseMode.value === 'rows' ? 'database' : 'dictionary'}`,
+)
 const step = ref(0)
 const submitting = ref(false)
 
@@ -65,6 +84,7 @@ function refreshCredentialsStatus() {
     credentialsConfigured.value = false
     return
   }
+
   credentialsConfigured.value =
     props.dataSource.credentials?.credentials?.configured === true
 }
@@ -206,6 +226,162 @@ const form = ref({
   sync_deletions: true,
 })
 
+interface DatabaseRowMapping {
+  resource_id: string
+  primary_key: string
+  updated_at: string
+  deleted_column: string
+  title_template: string
+  body_template: string
+  metadata_columns: string[]
+  selected_columns?: string[]
+  column_descriptions?: Record<string, string>
+  column_enums?: Record<string, { value: string; label: string }[]>
+}
+
+const rowMappings = computed<DatabaseRowMapping[]>(() =>
+  Array.isArray(form.value.config.settings.mappings) ? form.value.config.settings.mappings : [],
+)
+const previewOutput = ref('')
+const previewBusy = ref(false)
+
+async function previewMappedRows() {
+  if (previewBusy.value) return
+  syncRowMappings()
+  const sourceId = props.dataSource?.id || tempDsId.value
+  if (!sourceId || rowMappings.value.some(mapping =>
+    !mapping.primary_key || !mapping.title_template.trim() || !mapping.body_template.trim() ||
+    (mapping.selected_columns && mapping.selected_columns.length === 0))) {
+    MessagePlugin.warning(t('datasource.database.invalidMapping'))
+    return
+  }
+  if (!validFieldDescriptions()) {
+    MessagePlugin.warning(t('datasource.database.invalidDescription'))
+    return
+  }
+  if (!validFieldEnums()) {
+    MessagePlugin.warning(t('datasource.database.invalidEnums'))
+    return
+  }
+  const fingerprint = () => JSON.stringify([form.value.type, selectedResourceIds.value, form.value.config.settings])
+  const requested = fingerprint()
+  previewBusy.value = true
+  previewOutput.value = ''
+  try {
+    const response = await previewDatabaseRows(sourceId, selectedResourceIds.value, { ...form.value.config.settings })
+    if (fingerprint() !== requested) {
+      MessagePlugin.warning(t('datasource.database.previewChanged'))
+      return
+    }
+    previewOutput.value = JSON.stringify(response?.data ?? response, null, 2)
+  } catch (error: unknown) {
+    MessagePlugin.error(error instanceof Error ? error.message : t('datasource.database.queryFailed'))
+  } finally {
+    previewBusy.value = false
+  }
+}
+
+function mappingColumns(id: string): string[] {
+  const columns: unknown = resources.value.find(resource => resource.external_id === id)?.metadata?.columns
+  return Array.isArray(columns) ? columns.filter((column): column is string => typeof column === 'string') : []
+}
+
+function sensitiveColumns(id: string): string[] {
+  const columns: unknown = resources.value.find(resource => resource.external_id === id)?.metadata?.sensitive_columns
+  return Array.isArray(columns) ? columns.filter((column): column is string => typeof column === 'string') : []
+}
+
+function updateFieldMapping(mapping: DatabaseRowMapping) {
+  if (!mapping.selected_columns) return
+  const selected = new Set(mapping.selected_columns)
+  mapping.column_descriptions = Object.fromEntries(
+    Object.entries(mapping.column_descriptions || {}).filter(([name]) => selected.has(name)),
+  )
+  mapping.column_enums = Object.fromEntries(
+    Object.entries(mapping.column_enums || {}).filter(([name]) => selected.has(name)),
+  )
+  mapping.title_template = mapping.primary_key ? `{{.${mapping.primary_key}}}` : ''
+  mapping.body_template = mapping.selected_columns.map(name => {
+    const description = mapping.column_descriptions?.[name]?.trim()
+    return `${name}${description ? ` (${description})` : ''}: {{.${name}}}`
+  }).join('\n\n')
+}
+
+function replaceLegacyMapping(mapping: DatabaseRowMapping) {
+  if (mapping.selected_columns) return
+  mapping.selected_columns = []
+  mapping.column_descriptions = {}
+  mapping.column_enums = {}
+  mapping.metadata_columns = []
+  updateFieldMapping(mapping)
+}
+
+function setFieldSelected(mapping: DatabaseRowMapping, name: string, checked: boolean) {
+  const selected = mapping.selected_columns || []
+  mapping.selected_columns = checked ? [...selected.filter(column => column !== name), name] : selected.filter(column => column !== name)
+  updateFieldMapping(mapping)
+}
+
+function setFieldDescription(mapping: DatabaseRowMapping, name: string, value: string) {
+  mapping.column_descriptions = { ...mapping.column_descriptions, [name]: value }
+  updateFieldMapping(mapping)
+}
+
+function validFieldDescriptions(): boolean {
+  return rowMappings.value.every(mapping =>
+    Object.values(mapping.column_descriptions || {}).every(value =>
+      new TextEncoder().encode(value).length <= 1024 && !value.includes('{{') && !value.includes('}}')))
+}
+
+function addFieldEnum(mapping: DatabaseRowMapping, name: string) {
+  const entries = mapping.column_enums?.[name] || []
+  if (entries.length >= 100) return
+  mapping.column_enums = { ...mapping.column_enums, [name]: [...entries, { value: '', label: '' }] }
+}
+
+function removeFieldEnum(mapping: DatabaseRowMapping, name: string, index: number) {
+  const entries = (mapping.column_enums?.[name] || []).filter((_, i) => i !== index)
+  const enums = { ...mapping.column_enums }
+  if (entries.length) enums[name] = entries
+  else delete enums[name]
+  mapping.column_enums = enums
+}
+
+function validFieldEnums(): boolean {
+  const bytes = (value: string) => new TextEncoder().encode(value).length
+  return rowMappings.value.every(mapping =>
+    Object.values(mapping.column_enums || {}).every(entries => {
+      const seen = new Set<string>()
+      return entries.length <= 100 && entries.every(({ value, label }) => {
+        if (!value.trim() || !label.trim() || bytes(value) > 256 || bytes(label) > 1024 || seen.has(value)) return false
+        seen.add(value)
+        return true
+      })
+    }))
+}
+
+function syncRowMappings() {
+  if (!isDatabaseRows(form.value.type)) return
+  const selected = new Set(selectedResourceIds.value)
+  const previous = new Set(trackedDatabaseTables.value)
+  const added = selectedResourceIds.value.filter(id => !previous.has(id))
+  databaseQueryTables.value = [...databaseQueryTables.value.filter(id => selected.has(id)), ...added]
+  databaseSyncTables.value = [...databaseSyncTables.value.filter(id => selected.has(id)), ...added]
+  trackedDatabaseTables.value = [...selectedResourceIds.value]
+  const existing = new Map(rowMappings.value.map(mapping => [mapping.resource_id, mapping]))
+  form.value.config.settings = {
+    ...form.value.config.settings,
+    query_enabled: databaseQueryEnabled.value,
+    sync_enabled: databaseSyncEnabled.value,
+    query_resource_ids: [...databaseQueryTables.value],
+    sync_resource_ids: [...databaseSyncTables.value],
+    mappings: databaseSyncTables.value.map(id => existing.get(id) || {
+      resource_id: id, primary_key: '', updated_at: '', deleted_column: '',
+      title_template: '', body_template: '', metadata_columns: [], selected_columns: [], column_descriptions: {}, column_enums: {},
+    }),
+  }
+}
+
 // Yuque folder layout. The key lives in the raw settings bag, and a data source
 // created before this control existed carries no folder_mode at all — the
 // getter therefore reports the connector's own default (flat) rather than
@@ -245,6 +421,9 @@ const dingtalkIncludeUploadedFiles = computed({
 const resources = ref<Resource[]>([])
 const loadingResources = ref(false)
 const selectedResourceIds = ref<string[]>([])
+watch(() => [form.value.type, rowMappings.value, selectedResourceIds.value], () => {
+  previewOutput.value = ''
+}, { deep: true })
 const expandedResourceIds = ref(new Set<string>())
 // Lazy loading: parents whose children have already been fetched, and parents
 // currently being fetched. Used to load hierarchical sources (e.g. Feishu wiki)
@@ -677,6 +856,10 @@ interface ConnectorDef {
 
 const connectorDefs = computed<ConnectorDef[]>(() => [
   {
+    type: 'database', available: true, docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [],
+  },
+  {
     type: 'feishu',
     available: true,
     docUrl: 'https://open.feishu.cn/app',
@@ -853,6 +1036,22 @@ const connectorDefs = computed<ConnectorDef[]>(() => [
     ],
   },
   {
+    type: 'postgres_database', available: true, docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [],
+  },
+  {
+    type: 'mysql_database', available: true, docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [],
+  },
+  {
+    type: 'postgres_dictionary', available: true, docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [],
+  },
+  {
+    type: 'mysql_dictionary', available: true, docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [],
+  },
+  {
     type: 'seafile', available: true, docUrl: 'https://help.seafile.com/',
     permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
     fields: [
@@ -866,15 +1065,21 @@ const connectorDefs = computed<ConnectorDef[]>(() => [
 // connectorDefs so existing sources of these types remain editable (currentDef
 // still resolves them); only creating new ones is blocked. Feishu/Lark Drive,
 // Notion and Confluence are retired from the add flow; Lark and Seafile were
-// already hidden. Redmine is surfaced first.
+// already hidden. Existing database types remain editable, while new database
+// sources use one unified picker entry and choose engine/mode in the connection step.
 const HIDDEN_ADD_CONNECTOR_TYPES = new Set([
   'lark', 'seafile', 'feishu_drive', 'lark_drive', 'notion', 'confluence',
+  'postgres_database', 'mysql_database', 'postgres_dictionary', 'mysql_dictionary',
 ])
 
 const selectableConnectorDefs = computed(() =>
   connectorDefs.value
     .filter(def => !HIDDEN_ADD_CONNECTOR_TYPES.has(def.type))
-    .sort((a, b) => (a.type === 'redmine' ? -1 : b.type === 'redmine' ? 1 : 0)),
+    .sort((a, b) => {
+      const priority: Record<string, number> = { redmine: 0, database: 1 }
+      const rank = (type: string) => priority[type] ?? 2
+      return rank(a.type) - rank(b.type)
+    }),
 )
 
 const currentDef = computed(() => connectorDefs.value.find(d => d.type === form.value.type))
@@ -903,6 +1108,14 @@ watch(visible, async (v) => {
     }
     return
   }
+  unifiedDatabase.value = false
+  databaseEngine.value = 'postgres'
+  databaseMode.value = 'rows'
+  databaseQueryEnabled.value = true
+  databaseSyncEnabled.value = true
+  databaseQueryTables.value = []
+  databaseSyncTables.value = []
+  trackedDatabaseTables.value = []
   step.value = isEdit.value ? 1 : 0
   testResult.value = ''
   testErrorMsg.value = ''
@@ -953,7 +1166,31 @@ watch(visible, async (v) => {
       conflict_strategy: props.dataSource.conflict_strategy,
       sync_deletions: props.dataSource.sync_deletions,
     }
+    if (isDatabaseSource(form.value.type)) {
+      unifiedDatabase.value = true
+      databaseEngine.value = form.value.type.startsWith('postgres_') ? 'postgres' : 'mysql'
+      databaseMode.value = form.value.type.endsWith('_dictionary') ? 'dictionary' : 'rows'
+    }
     selectedResourceIds.value = form.value.config?.resource_ids || []
+    if (isDatabaseRows(form.value.type)) {
+      const settings = form.value.config.settings
+      if (Array.isArray(settings.mappings)) {
+        settings.mappings = settings.mappings.map((mapping: DatabaseRowMapping) => ({
+          ...mapping,
+          metadata_columns: [...(mapping.metadata_columns || [])],
+          ...(mapping.selected_columns ? { selected_columns: [...mapping.selected_columns] } : {}),
+          ...(mapping.column_descriptions ? { column_descriptions: { ...mapping.column_descriptions } } : {}),
+          ...(mapping.column_enums ? { column_enums: Object.fromEntries(
+            Object.entries(mapping.column_enums).map(([name, entries]) => [name, entries.map(entry => ({ ...entry }))]),
+          ) } : {}),
+        }))
+      }
+      databaseQueryEnabled.value = settings.query_enabled !== false
+      databaseSyncEnabled.value = settings.sync_enabled !== false
+      databaseQueryTables.value = Array.isArray(settings.query_resource_ids) ? [...settings.query_resource_ids] : [...selectedResourceIds.value]
+      databaseSyncTables.value = Array.isArray(settings.sync_resource_ids) ? [...settings.sync_resource_ids] : [...selectedResourceIds.value]
+      trackedDatabaseTables.value = [...selectedResourceIds.value]
+    }
     if (isGitLabConnector(form.value.type)) {
       const savedProjects = Array.isArray(form.value.config.settings.projects) ? form.value.config.settings.projects : []
       gitlabProjects.value = savedProjects.map((project: any) => ({
@@ -1036,29 +1273,78 @@ watch(
   },
 )
 
+function blankDatabaseCredentials(engine: DatabaseEngine): Record<string, string> {
+  return { host: '', port: engine === 'postgres' ? '5432' : '3306', database: '', username: '', password: '' }
+}
+
+async function updateUnifiedDatabaseType() {
+  if (!isUnifiedDatabase.value || isEdit.value) return
+  const nextType = unifiedDatabaseType.value
+  if (nextType === form.value.type) return
+  const previousType = form.value.type
+  const previousEngine: DatabaseEngine = previousType.startsWith('postgres_') ? 'postgres' : 'mysql'
+  databaseChoiceUpdating.value = true
+  try {
+    if (tempDsId.value) {
+      const oldId = tempDsId.value
+      await deleteDataSource(oldId)
+      tempDsId.value = ''
+    }
+    form.value.type = nextType
+    form.value.config.settings = {}
+    form.value.config.resource_ids = []
+    selectedResourceIds.value = []
+    databaseQueryTables.value = []
+    databaseSyncTables.value = []
+    trackedDatabaseTables.value = []
+    resources.value = []
+    testResult.value = ''
+    testErrorMsg.value = ''
+    if (previousEngine !== databaseEngine.value) {
+      form.value.config.credentials = blankDatabaseCredentials(databaseEngine.value)
+    }
+  } catch (error: unknown) {
+    databaseEngine.value = previousEngine
+    databaseMode.value = previousType.endsWith('_dictionary') ? 'dictionary' : 'rows'
+    MessagePlugin.error(error instanceof Error ? error.message : t('datasource.database.connectionFailed'))
+  } finally {
+    databaseChoiceUpdating.value = false
+  }
+}
+
 function selectType(def: ConnectorDef) {
   if (!def.available) return
-  form.value.type = def.type
-  form.value.name = t(`datasource.connector.${def.type}`)
-  form.value.config.credentials = def.type === "confluence" ? { edition: "server" } : {}
-  if (isFeishuFamilyConnector(def.type)) {
+  unifiedDatabase.value = def.type === 'database'
+  if (unifiedDatabase.value) {
+    databaseEngine.value = 'postgres'
+    databaseMode.value = 'rows'
+  }
+  const selectedType = unifiedDatabase.value ? unifiedDatabaseType.value : def.type
+  form.value.type = selectedType
+  form.value.name = unifiedDatabase.value
+    ? t('datasource.database.defaultName')
+    : t(`datasource.connector.${selectedType}`)
+  form.value.config.credentials = unifiedDatabase.value
+    ? blankDatabaseCredentials(databaseEngine.value)
+    : selectedType === "confluence" ? { edition: "server" } : {}
+  if (isFeishuFamilyConnector(selectedType)) {
     form.value.config.settings.parse_mode = form.value.config.settings.parse_mode || 'blocks'
   } else {
     // Backtracking from a Feishu/Lark type must not leak parse_mode into
     // other connectors' settings.
     delete form.value.config.settings.parse_mode
   }
-  if (def.type === 'confluence') {
+  if (selectedType === 'confluence') {
     form.value.config.settings = { ...form.value.config.settings, edition: 'server' }
   }
   // A new Yuque source opts into the book's folder hierarchy. Only on create:
   // an existing source keeps what it was built with, so the "folder layout is
   // owned by the connector" caveat never applies to sources that predate it.
-  if (def.type === 'yuque' && !isEdit.value) {
+  if (selectedType === 'yuque' && !isEdit.value) {
     form.value.config.settings = { ...form.value.config.settings, folder_mode: 'toc' }
   }
-  if (isGitLabConnector(def.type)) addGitLabProject()
-  if (isRedmineConnector(def.type)) {
+  if (isGitLabConnector(selectedType)) addGitLabProject()
+  if (isRedmineConnector(selectedType)) {
     // Mirror the backend defaults so a freshly-selected Redmine source has
     // sensible settings before the user reaches step 2.
     redmineProjectOptions.value = []
@@ -1070,8 +1356,20 @@ function selectType(def: ConnectorDef) {
     redmineCreatedAfter.value = ''
     form.value.config.settings = {}
   }
+  if (isDatabaseSource(selectedType)) {
+    form.value.config.settings = {}
+    form.value.config.resource_ids = []
+    selectedResourceIds.value = []
+    resources.value = []
+    form.value.sync_deletions = true
+  }
   rssAuthHeaders.value = []
   step.value = 1
+}
+
+function backToTypeSelection() {
+  unifiedDatabase.value = false
+  step.value = 0
 }
 
 // --- Test connection ---
@@ -1080,7 +1378,9 @@ async function testConnection() {
   syncConfluencePublicFieldsToSettings()
   if (!validateRssFeedUrls()) return
   if (!isEdit.value || !credentialsConfigured.value || replaceCredentialsMode.value) {
-    const fields = displayedCredentialFields.value
+    const fields: { key: string; labelKey: string; optional?: boolean; fieldType?: string }[] = isUnifiedDatabase.value
+      ? ['host', 'port', 'database', 'username', 'password'].map(key => ({ key, labelKey: `datasource.database.${key}` }))
+      : displayedCredentialFields.value
     for (const f of fields) {
       if (f.optional || f.fieldType === 'custom_headers') continue
       if (!form.value.config.credentials[f.key]) {
@@ -1098,7 +1398,7 @@ async function testConnection() {
     // connection when keeping its credentials; test replacements directly
     // without persisting them until the user saves the data source.
     if (isEdit.value && tempDsId.value && !needsConnectionTest()) {
-      await updateDataSource(tempDsId.value, {
+      if (!isDatabaseSource(form.value.type)) await updateDataSource(tempDsId.value, {
         ...form.value,
         knowledge_base_id: props.kbId,
       } as any)
@@ -1134,6 +1434,13 @@ async function loadResources() {
       } as any)
       const created = res?.data || res
       tempDsId.value = created.id
+    } else if (isDatabaseSource(form.value.type) && credentialsInputVisible.value) {
+      await putDataSourceCredentials(tempDsId.value, { ...form.value.config.credentials })
+      if (isEdit.value) {
+        credentialsConfigured.value = true
+        replaceCredentialsMode.value = false
+        form.value.config.credentials = {}
+      }
     } else if (!isEdit.value) {
       await updateDataSource(tempDsId.value, {
         ...form.value,
@@ -1143,6 +1450,11 @@ async function loadResources() {
 
     const res = await listResources(tempDsId.value)
     resources.value = res?.data || res || []
+    if (isDatabaseSource(form.value.type)) {
+      const available = new Set(resources.value.map(r => r.external_id))
+      selectedResourceIds.value = selectedResourceIds.value.filter(id => available.has(id))
+      syncRowMappings()
+    }
     // Any parent that already arrived with children (connectors returning the
     // full tree, e.g. Notion) needs no further lazy fetch.
     const parentsWithChildren = new Set<string>()
@@ -1168,10 +1480,13 @@ async function loadResources() {
       const hidden = selectedResourceIds.value.filter(id => !loaded.has(id))
       if (hidden.length > 0) void revealExistingSelections(hidden)
     }
+    return true
   } catch (e: any) {
     MessagePlugin.error(e?.message || e?.error || t('datasource.resourceLoadFailed'))
+    return false
+  } finally {
+    loadingResources.value = false
   }
-  loadingResources.value = false
 }
 
 // revealExistingSelections asks the backend which ancestors must be expanded to
@@ -1274,6 +1589,7 @@ function toggleResource(id: string) {
     return
   }
   selectedResourceIds.value = [...cover]
+  syncRowMappings()
 }
 
 function validateRssFeedUrls(): boolean {
@@ -1288,6 +1604,22 @@ function validateRssFeedUrls(): boolean {
 function validateStep1Fields(): boolean {
   syncRssAuthHeadersToCredentials()
   if (!validateRssFeedUrls()) return false
+  if (isDatabaseRows(form.value.type) && !databaseQueryEnabled.value && !databaseSyncEnabled.value) {
+    MessagePlugin.warning(t('datasource.database.capabilityRequired'))
+    return false
+  }
+  if (isEdit.value && credentialsConfigured.value && !replaceCredentialsMode.value) {
+    return true
+  }
+  if (isUnifiedDatabase.value) {
+    for (const key of ['host', 'port', 'database', 'username', 'password']) {
+      if (!String(form.value.config.credentials[key] || '').trim()) {
+        MessagePlugin.warning(`${t(`datasource.database.${key}`)} ${t('datasource.isRequired')}`)
+        return false
+      }
+    }
+    return true
+  }
   if (isEdit.value && credentialsConfigured.value && !replaceCredentialsMode.value) {
     return true
   }
@@ -1304,11 +1636,38 @@ function validateStep1Fields(): boolean {
 }
 
 async function nextStep() {
+  if (loadingResources.value) return
   if (step.value === 1) {
     if (!validateStep1Fields()) return
     if (needsConnectionTest() && testResult.value !== 'success') {
       await testConnection()
       if ((testResult.value as string) !== 'success') return
+    }
+    if (step.value === 1 && isDatabaseSource(form.value.type)) {
+      if (await loadResources()) step.value = 2
+      return
+    }
+  }
+  if (step.value === 2 && isDatabaseRows(form.value.type)) {
+    syncRowMappings()
+    if ((databaseQueryEnabled.value && databaseQueryTables.value.length === 0) ||
+        (databaseSyncEnabled.value && databaseSyncTables.value.length === 0)) {
+      MessagePlugin.warning(t('datasource.database.scopeRequired'))
+      return
+    }
+    if (databaseSyncEnabled.value && rowMappings.value.some(mapping =>
+      !mapping.primary_key || !mapping.title_template.trim() || !mapping.body_template.trim() ||
+      (mapping.selected_columns && mapping.selected_columns.length === 0))) {
+      MessagePlugin.warning(t('datasource.database.invalidMapping'))
+      return
+    }
+    if (databaseSyncEnabled.value && !validFieldDescriptions()) {
+      MessagePlugin.warning(t('datasource.database.invalidDescription'))
+      return
+    }
+    if (databaseSyncEnabled.value && !validFieldEnums()) {
+      MessagePlugin.warning(t('datasource.database.invalidEnums'))
+      return
     }
   }
   if (step.value === 2 && isDriveConnector(form.value.type)) {
@@ -1411,6 +1770,14 @@ async function commitCredentialsIfNeeded(dsId: string): Promise<boolean> {
 
 // --- Final submit ---
 async function handleSubmit() {
+  if (isDatabaseSource(form.value.type)) {
+    form.value.sync_deletions = true
+    if (isDatabaseDictionary(form.value.type)) form.value.config.settings = {}
+    else {
+      syncRowMappings()
+      if (!databaseSyncEnabled.value) form.value.sync_schedule = ''
+    }
+  }
   form.value.config.resource_ids = selectedResourceIds.value
   submitting.value = true
   try {
@@ -1427,7 +1794,7 @@ async function handleSubmit() {
       }
       await updateDataSource(tempDsId.value, {
         ...form.value,
-        config: buildConfigPayload(),
+        config: { ...buildConfigPayload(), credentials: {} },
         knowledge_base_id: props.kbId,
         status: 'active',
       } as any)
@@ -1445,13 +1812,15 @@ async function handleSubmit() {
 
     if (isEdit.value) {
       MessagePlugin.warning(t('datasource.updateSuccessSyncHint'))
-    } else {
+    } else if (!isDatabaseRows(form.value.type) || databaseSyncEnabled.value) {
       try {
         await triggerSync(dataSourceId)
         MessagePlugin.success(t('datasource.createAndSyncSuccess'))
       } catch (e: any) {
         MessagePlugin.warning(e?.message || e?.error || t('datasource.createButSyncFailed'))
       }
+    } else {
+      MessagePlugin.success(t('datasource.database.queryOnlySaved'))
     }
 
     emit('saved')
@@ -1494,6 +1863,8 @@ function resourceIconName(r: Resource): string {
   if (r.type === 'library') return 'root-list'
   if (r.has_children) return 'folder'
   switch (r.type) {
+    case 'table':
+      return 'table'
     case 'wiki_space':
       return 'root-list'
     case 'book':
@@ -1539,21 +1910,31 @@ function resourceRowState(id: string): CheckState {
   return checkStates.value.get(id) || 'unchecked'
 }
 
-const stepTitles = computed(() => [
-  t('datasource.step.selectType'),
-  t('datasource.step.credentials'),
-  t('datasource.step.resources'),
-  t('datasource.step.strategy'),
-])
+const stepTitles = computed(() => isUnifiedDatabase.value
+  ? [
+      t('datasource.database.connectionTitle'),
+      t('datasource.step.resources'),
+      isDatabaseRows(form.value.type) && !databaseSyncEnabled.value
+        ? t('datasource.database.confirmationTitle')
+        : t('datasource.step.strategy'),
+    ]
+  : [
+      t('datasource.step.selectType'),
+      t('datasource.step.credentials'),
+      t('datasource.step.resources'),
+      t('datasource.step.strategy'),
+    ])
+const displayedStepIndex = computed(() => isUnifiedDatabase.value ? step.value - 1 : step.value)
 
 const drawerTitle = computed(() =>
   isEdit.value ? t('datasource.editTitle') : t('datasource.createTitle'),
 )
 
-const drawerDescription = computed(() => stepTitles.value[step.value] ?? '')
+const drawerDescription = computed(() => stepTitles.value[displayedStepIndex.value] ?? '')
 
 const drawerConfirmText = computed(() => {
   if (step.value === 3) {
+    if (isDatabaseRows(form.value.type) && !databaseSyncEnabled.value) return t('datasource.save')
     return isEdit.value ? t('datasource.save') : t('datasource.createAndSync')
   }
   if (step.value >= 1) return t('datasource.next')
@@ -1566,10 +1947,10 @@ const drawerConfirmText = computed(() => {
     v-model:visible="visible"
     :title="drawerTitle"
     :description="drawerDescription"
-    :class="[form.type ? `datasource-editor-drawer datasource-editor-drawer--${form.type}` : 'datasource-editor-drawer', { 'ds-fixed-step': step === 2 && !isGitLabConnector(form.type) && !isRedmineConnector(form.type) }]"
+    :class="[form.type ? `datasource-editor-drawer datasource-editor-drawer--${form.type}` : 'datasource-editor-drawer', { 'ds-fixed-step': step === 2 && !isGitLabConnector(form.type) && !isRedmineConnector(form.type) && !isDatabaseSource(form.type) }]"
     :hide-footer="step === 0"
     :confirm-text="drawerConfirmText"
-    :confirm-loading="submitting || (step === 1 && testing)"
+    :confirm-loading="submitting || (step === 1 && (testing || loadingResources))"
     storage-key="setting-drawer:width:datasource-editor"
     width="640px"
     @confirm="handleDrawerConfirm"
@@ -1584,7 +1965,7 @@ const drawerConfirmText = computed(() => {
     </template>
 
     <template v-if="step === 1" #footer-left>
-      <t-button v-if="!isEdit" variant="outline" @click="step = 0">
+      <t-button v-if="!isEdit" variant="outline" @click="backToTypeSelection">
         {{ t('datasource.back') }}
       </t-button>
       <t-button variant="outline" :loading="testing" @click="testConnection">
@@ -1626,10 +2007,10 @@ const drawerConfirmText = computed(() => {
       <div
         v-for="(title, i) in stepTitles"
         :key="i"
-        :class="['ds-step', { active: step === i, done: step > i }]"
+        :class="['ds-step', { active: displayedStepIndex === i, done: displayedStepIndex > i }]"
       >
         <span class="ds-step-num">
-          <t-icon v-if="step > i" name="check" class="ds-step-check" />
+          <t-icon v-if="displayedStepIndex > i" name="check" class="ds-step-check" />
           <template v-else>{{ i + 1 }}</template>
         </span>
         <span class="ds-step-title">{{ title }}</span>
@@ -1660,6 +2041,8 @@ const drawerConfirmText = computed(() => {
 
     <!-- Step 1: Credentials -->
     <template v-if="step === 1">
+      <p v-if="isDatabaseDictionary(form.type)" class="form-desc">{{ t('datasource.dictionary.setupHint') }}</p>
+      <p v-if="isDatabaseRows(form.type)" class="form-desc">{{ t('datasource.database.mappingHint') }}</p>
       <div
         v-if="currentDef && currentDef.requiredPermissions.length > 0"
         class="ds-setup-guide ds-setup-guide--standalone"
@@ -1722,7 +2105,7 @@ const drawerConfirmText = computed(() => {
         </div>
       </div>
 
-      <section class="setting-drawer__section">
+      <section v-if="!isUnifiedDatabase" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.sectionBasic') }}</h4>
 
         <div v-if="currentDef?.docUrl" class="inline-alert">
@@ -1745,6 +2128,81 @@ const drawerConfirmText = computed(() => {
         </div>
       </section>
 
+      <section v-if="isUnifiedDatabase" class="setting-drawer__section">
+        <h4 class="setting-drawer__section-title">{{ t('datasource.database.connectionTitle') }}</h4>
+        <div class="form-item">
+          <label class="form-label required">{{ t('datasource.nameLabel') }}</label>
+          <t-input v-model="form.name" :placeholder="t('datasource.database.defaultName')" />
+        </div>
+        <div class="form-item">
+          <label class="form-label required">{{ t('datasource.database.engine') }}</label>
+          <t-select v-model="databaseEngine" :disabled="isEdit || databaseChoiceUpdating" @change="updateUnifiedDatabaseType">
+            <t-option value="postgres" :label="t('datasource.database.postgresql')" />
+            <t-option value="mysql" :label="t('datasource.database.mysql')" />
+          </t-select>
+        </div>
+        <div v-if="isEdit && isDatabaseDictionary(form.type)" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.mode') }}</label>
+          <t-select v-model="databaseMode" :disabled="isEdit || databaseChoiceUpdating" @change="updateUnifiedDatabaseType">
+            <t-option value="rows" :label="t('datasource.database.modeRows')" />
+            <t-option value="dictionary" :label="t('datasource.database.modeDictionary')" />
+          </t-select>
+          <p class="form-desc">{{ t(databaseMode === 'dictionary' ? 'datasource.database.dictionaryModeHint' : 'datasource.database.rowsModeHint') }}</p>
+        </div>
+        <div v-if="isDatabaseRows(form.type)" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.capabilities') }}</label>
+          <div><t-checkbox v-model="databaseQueryEnabled">{{ t('datasource.database.enableQuery') }}</t-checkbox></div>
+          <div><t-checkbox v-model="databaseSyncEnabled">{{ t('datasource.database.enableSync') }}</t-checkbox></div>
+          <p class="form-desc">{{ t('datasource.database.capabilitiesHint') }}</p>
+        </div>
+        <div v-if="isEdit && credentialsConfigured && !replaceCredentialsMode" class="form-item">
+          <div class="credential-faux-input" :class="{ 'is-confirm-remove': pendingRemoveCredentials }">
+            <template v-if="pendingRemoveCredentials">
+              <t-icon name="error-circle-filled" class="credential-status-icon warn" />
+              <span class="credential-faux-text danger">{{ t('credential.confirmRemovePrompt') }}</span>
+              <div class="credential-actions">
+                <t-button size="small" variant="text" @click="cancelPendingRemoveCredentials">{{ t('common.cancel') }}</t-button>
+                <t-button size="small" variant="text" theme="danger" :loading="removingCredentials" @click="confirmRemoveCredentials">
+                  {{ t('credential.confirmRemove') }}
+                </t-button>
+              </div>
+            </template>
+            <template v-else>
+              <t-icon name="check-circle-filled" class="credential-status-icon success" />
+              <span class="credential-faux-text">{{ t('credential.configured') }}</span>
+              <div class="credential-actions">
+                <t-button size="small" variant="text" @click="enterReplaceCredentials">{{ t('credential.update') }}</t-button>
+                <t-button size="small" variant="text" theme="danger" @click="requestRemoveCredentials">{{ t('credential.remove') }}</t-button>
+              </div>
+            </template>
+          </div>
+        </div>
+        <p v-if="isEdit && credentialsConfigured && !replaceCredentialsMode" class="form-desc">
+          {{ t('datasource.database.configuredConnectionHint') }}
+        </p>
+        <div v-if="credentialsInputVisible" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.host') }}</label>
+          <t-input v-model="form.config.credentials.host" placeholder="172.21.84.172" autocomplete="off" spellcheck="false" />
+        </div>
+        <div v-if="credentialsInputVisible" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.port') }}</label>
+          <t-input v-model="form.config.credentials.port" :placeholder="databaseEngine === 'postgres' ? '5432' : '3306'" inputmode="numeric" autocomplete="off" />
+        </div>
+        <div v-if="credentialsInputVisible" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.database') }}</label>
+          <t-input v-model="form.config.credentials.database" autocomplete="off" spellcheck="false" />
+        </div>
+        <div v-if="credentialsInputVisible" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.username') }}</label>
+          <t-input v-model="form.config.credentials.username" autocomplete="off" spellcheck="false" />
+        </div>
+        <div v-if="credentialsInputVisible" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.password') }}</label>
+          <t-input v-model="form.config.credentials.password" type="password" autocomplete="new-password" spellcheck="false" />
+        </div>
+        <p v-if="credentialsInputVisible" class="form-desc">{{ t('datasource.database.ssrFAllowlistHint') }}</p>
+      </section>
+
       <section v-if="form.type === 'rss'" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.field.feedUrls') }}</h4>
         <div class="form-item">
@@ -1760,7 +2218,7 @@ const drawerConfirmText = computed(() => {
         </div>
       </section>
 
-      <section class="setting-drawer__section">
+      <section v-if="!isUnifiedDatabase" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.credentialsLabel') }}</h4>
 
         <div v-if="isEdit && credentialsConfigured && !replaceCredentialsMode" class="form-item">
@@ -1909,6 +2367,7 @@ const drawerConfirmText = computed(() => {
 
     <!-- Step 2: Select resources -->
     <section v-if="step === 2" class="setting-drawer__section ds-resource-section">
+      <p v-if="isDatabaseDictionary(form.type)" class="ds-resource-hint">{{ t('datasource.dictionary.resourcesHint') }}</p>
       <template v-if="isGitLabConnector(form.type)">
         <h4 class="setting-drawer__section-title">{{ t('datasource.gitlab.projects') }}</h4>
         <p class="ds-resource-hint">{{ t('datasource.gitlab.projectsHint') }}</p>
@@ -2116,6 +2575,8 @@ const drawerConfirmText = computed(() => {
       <div v-else class="ds-resource-empty">
         <t-icon name="info-circle" size="32px" style="color: var(--td-warning-color); margin-bottom: 8px;" />
         <p class="ds-empty-title">{{ t('datasource.noResources') }}</p>
+        <p v-if="isDatabaseDictionary(form.type)" class="ds-empty-desc">{{ t('datasource.dictionary.resourcesHint') }}</p>
+        <template v-else>
         <p class="ds-empty-desc">{{ t(`datasource.noResourcesDesc_${form.type}`, t('datasource.noResourcesDesc')) }}</p>
         <div class="ds-guide-steps">
           <div class="ds-guide-step">
@@ -2131,6 +2592,7 @@ const drawerConfirmText = computed(() => {
             <span>{{ t(`datasource.guideStep3_${form.type}`, t('datasource.guideStep3')) }}</span>
           </div>
         </div>
+        </template>
         <div class="ds-empty-actions">
           <button type="button" class="ds-empty-retry" @click="loadResources">
             {{ t('datasource.retryLoadResources') }}
@@ -2139,18 +2601,113 @@ const drawerConfirmText = computed(() => {
         </div>
       </div>
       </template>
+      <section v-if="isDatabaseRows(form.type) && selectedResourceIds.length" class="setting-drawer__section">
+        <div v-if="databaseQueryEnabled" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.queryTables') }}</label>
+          <t-select v-model="databaseQueryTables" multiple @change="syncRowMappings">
+            <t-option v-for="id in selectedResourceIds" :key="id" :value="id" :label="resources.find(resource => resource.external_id === id)?.name || id" />
+          </t-select>
+        </div>
+        <div v-if="databaseSyncEnabled" class="form-item">
+          <label class="form-label required">{{ t('datasource.database.syncTables') }}</label>
+          <t-select v-model="databaseSyncTables" multiple @change="syncRowMappings">
+            <t-option v-for="id in selectedResourceIds" :key="id" :value="id" :label="resources.find(resource => resource.external_id === id)?.name || id" />
+          </t-select>
+        </div>
+      </section>
+      <section v-if="isDatabaseRows(form.type) && databaseSyncEnabled && rowMappings.length" class="setting-drawer__section">
+        <h4>{{ t('datasource.database.fieldConfiguration') }}</h4>
+        <p class="form-desc">{{ t('datasource.database.fieldConfigurationHint') }}</p>
+        <div v-for="mapping in rowMappings" :key="mapping.resource_id" class="form-item">
+          <strong>{{ resources.find(resource => resource.external_id === mapping.resource_id)?.name }}</strong>
+          <label class="form-label required">{{ t('datasource.database.primaryKey') }}</label>
+          <t-select v-model="mapping.primary_key" @change="updateFieldMapping(mapping)">
+            <t-option v-for="column in mappingColumns(mapping.resource_id)" :key="column" :value="column" :label="column" :disabled="sensitiveColumns(mapping.resource_id).includes(column)" />
+          </t-select>
+          <p class="form-desc">{{ t('datasource.database.primaryKeyHint') }}</p>
+          <label class="form-label">{{ t('datasource.database.updatedAt') }}</label>
+          <t-select v-model="mapping.updated_at" clearable>
+            <t-option v-for="column in mappingColumns(mapping.resource_id)" :key="column" :value="column" :label="column" :disabled="sensitiveColumns(mapping.resource_id).includes(column)" />
+          </t-select>
+          <label class="form-label">{{ t('datasource.database.deletedColumn') }}</label>
+          <t-select v-model="mapping.deleted_column" clearable>
+            <t-option v-for="column in mappingColumns(mapping.resource_id)" :key="column" :value="column" :label="column" :disabled="sensitiveColumns(mapping.resource_id).includes(column)" />
+          </t-select>
+          <template v-if="mapping.selected_columns">
+            <label class="form-label required">{{ t('datasource.database.syncFields') }}</label>
+            <div v-for="column in mappingColumns(mapping.resource_id)" :key="column">
+              <div class="db-field-row">
+                <t-checkbox
+                  :checked="mapping.selected_columns.includes(column)"
+                  :disabled="sensitiveColumns(mapping.resource_id).includes(column)"
+                  @change="setFieldSelected(mapping, column, $event)"
+                >{{ column }}</t-checkbox>
+                <span v-if="sensitiveColumns(mapping.resource_id).includes(column)" class="form-desc">{{ t('datasource.database.autoSensitive') }}</span>
+                <t-input
+                  v-else-if="mapping.selected_columns.includes(column)"
+                  :model-value="mapping.column_descriptions?.[column] || ''"
+                  :maxlength="1024"
+                  :placeholder="t('datasource.database.fieldDescription')"
+                  @change="setFieldDescription(mapping, column, $event)"
+                />
+              </div>
+              <div v-if="mapping.selected_columns.includes(column) && !sensitiveColumns(mapping.resource_id).includes(column)" class="db-field-enums">
+                <div v-for="(entry, index) in mapping.column_enums?.[column] || []" :key="index" class="db-field-row">
+                  <t-input v-model="entry.value" :aria-label="t('datasource.database.enumValue')" :placeholder="t('datasource.database.enumValue')" />
+                  <t-input v-model="entry.label" :aria-label="t('datasource.database.enumLabel')" :placeholder="t('datasource.database.enumLabel')" />
+                  <t-button variant="text" @click="removeFieldEnum(mapping, column, index)">{{ t('datasource.database.removeEnum') }}</t-button>
+                </div>
+                <t-button variant="text" size="small" :disabled="(mapping.column_enums?.[column]?.length || 0) >= 100" @click="addFieldEnum(mapping, column)">
+                  {{ t('datasource.database.addEnum') }}
+                </t-button>
+              </div>
+            </div>
+            <p class="form-desc">{{ t('datasource.database.enumHint') }}</p>
+            <p class="form-desc">{{ t('datasource.database.sensitiveRuleHint') }}</p>
+          </template>
+          <template v-else>
+            <p class="form-desc">{{ t('datasource.database.legacyTemplateHint') }}</p>
+            <t-popconfirm
+              :content="t('datasource.database.replaceLegacyConfirm')"
+              :confirm-btn="{ content: t('datasource.database.replaceLegacy'), theme: 'primary' }"
+              :cancel-btn="{ content: t('common.cancel') }"
+              attach="body"
+              @confirm="replaceLegacyMapping(mapping)"
+            >
+              <t-button variant="outline">{{ t('datasource.database.replaceLegacy') }}</t-button>
+            </t-popconfirm>
+            <label class="form-label required">{{ t('datasource.database.titleTemplate') }}</label>
+            <t-input v-model="mapping.title_template" :placeholder="'{{.id}}'" />
+            <label class="form-label">{{ t('datasource.database.metadataColumns') }}</label>
+            <t-select v-model="mapping.metadata_columns" multiple clearable>
+              <t-option v-for="column in mappingColumns(mapping.resource_id)" :key="column" :value="column" :label="column" />
+            </t-select>
+            <label class="form-label required">{{ t('datasource.database.bodyTemplate') }}</label>
+            <t-textarea v-model="mapping.body_template" :placeholder="'# {{.title}}'" :autosize="{ minRows: 3, maxRows: 8 }" />
+          </template>
+        </div>
+        <t-button :loading="previewBusy" @click="previewMappedRows">{{ t('datasource.database.preview') }}</t-button>
+        <pre v-if="previewOutput" style="max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere">{{ previewOutput }}</pre>
+      </section>
     </section>
 
     <!-- Step 3: Sync strategy -->
     <template v-if="step === 3">
-      <section class="setting-drawer__section">
+      <section v-if="isDatabaseRows(form.type) && !databaseSyncEnabled" class="setting-drawer__section">
+        <h4 class="setting-drawer__section-title">{{ t('datasource.database.confirmationTitle') }}</h4>
+        <p class="form-desc">{{ t('datasource.database.queryOnlySummary') }}</p>
+        <ul>
+          <li v-for="id in databaseQueryTables" :key="id">{{ resources.find(resource => resource.external_id === id)?.name || id }}</li>
+        </ul>
+      </section>
+      <section v-if="!isDatabaseRows(form.type) || databaseSyncEnabled" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.syncScheduleLabel') }}</h4>
         <t-select v-model="form.sync_schedule">
           <t-option v-for="p in schedulePresets" :key="p.value" :value="p.value" :label="p.label" />
         </t-select>
       </section>
 
-      <section class="setting-drawer__section">
+      <section v-if="!isDatabaseRows(form.type) || databaseSyncEnabled" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.syncModeLabel') }}</h4>
         <div class="form-item form-item--flat">
           <div class="option-group" role="radiogroup" :aria-label="t('datasource.syncModeLabel')">
@@ -2242,7 +2799,8 @@ const drawerConfirmText = computed(() => {
         </div>
 
         <div class="form-item form-item--flat">
-          <t-checkbox v-model="form.sync_deletions">{{ t('datasource.syncDeletions') }}</t-checkbox>
+          <t-checkbox v-model="form.sync_deletions" :disabled="isDatabaseSource(form.type)">{{ t('datasource.syncDeletions') }}</t-checkbox>
+          <p v-if="isDatabaseSource(form.type)" class="form-desc">{{ t('datasource.dictionary.deletionHint') }}</p>
         </div>
       </section>
 
@@ -2302,6 +2860,20 @@ const drawerConfirmText = computed(() => {
 </template>
 
 <style scoped lang="less">
+.db-field-enums {
+  margin-left: 24px;
+}
+
+.db-field-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0;
+}
+
+.db-field-row .t-input {
+  flex: 1;
+}
 @import './datasource-surface.less';
 .ds-steps {
   display: flex;

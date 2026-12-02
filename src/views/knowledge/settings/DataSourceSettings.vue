@@ -15,6 +15,7 @@ import { humanizeCron, relativeTime } from '@/utils/cronHumanize'
 import DataSourceEditorDialog from './DataSourceEditorDialog.vue'
 import DataSourceSyncLogs from './DataSourceSyncLogs.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
+import DatabaseQueryDialog from './DatabaseQueryDialog.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useAssistantDataChange } from '@/utils/assistantDataChange'
 
@@ -35,6 +36,21 @@ const editingDs = ref<DataSource | null>(null)
 const logsVisible = ref(false)
 const logsDsId = ref('')
 const logsDsName = ref('')
+const queryVisible = ref(false)
+const querySourceId = ref('')
+
+function openDatabaseQuery(ds: DataSource) {
+  querySourceId.value = ds.id
+  queryVisible.value = true
+}
+function supportsDatabaseQuery(ds: DataSource) {
+  return ['postgres_dictionary', 'mysql_dictionary', 'postgres_database', 'mysql_database'].includes(ds.type) &&
+    ds.config?.settings?.query_enabled !== false
+}
+
+function supportsSync(ds: DataSource) {
+  return !['postgres_database', 'mysql_database'].includes(ds.type) || ds.config?.settings?.sync_enabled !== false
+}
 const pollTimer = ref<number | null>(null)
 
 function stopPolling() {
@@ -215,8 +231,17 @@ onBeforeUnmount(stopPolling)
             <DataSourceTypeIcon :type="ds.type" variant="badge" />
           </div>
           <div class="ds-card__body">
+            <t-button
+              v-if="supportsDatabaseQuery(ds)"
+              variant="text"
+              size="small"
+              @click.stop="openDatabaseQuery(ds)"
+            >{{ t('datasource.database.queryTitle') }}</t-button>
             <div class="ds-card__header">
               <h3 class="ds-card__title" :title="ds.name">{{ ds.name }}</h3>
+              <span v-if="ds.type === 'postgres_dictionary' || ds.type === 'mysql_dictionary'" class="section-description">
+                {{ t('datasource.dictionary.metadataOnly') }}
+              </span>
               <div class="ds-card__actions" @click.stop>
                 <t-dropdown trigger="click" :min-column-width="140" attach="body">
                   <t-button
@@ -234,7 +259,7 @@ onBeforeUnmount(stopPolling)
                         <t-icon name="edit" /> {{ t('datasource.edit') }}
                       </t-dropdown-item>
                       <t-dropdown-item
-                        v-if="canManageDataSource"
+                        v-if="canManageDataSource && supportsSync(ds)"
                         :disabled="isSyncRunning(ds)"
                         @click="handleSync(ds)"
                       >
@@ -335,6 +360,7 @@ onBeforeUnmount(stopPolling)
       </div>
     </t-loading>
 
+    <DatabaseQueryDialog v-model:visible="queryVisible" :source-id="querySourceId" />
     <DataSourceEditorDialog
       v-model:visible="editorVisible"
       :kb-id="kbId"

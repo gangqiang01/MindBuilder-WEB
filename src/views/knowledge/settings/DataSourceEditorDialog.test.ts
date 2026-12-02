@@ -31,6 +31,7 @@ async function fixture({
   settings = { projects: [{ project_id: '123', paths: [] }] },
   resources = [],
   redmineProjectError = '',
+  resourceError = '',
   dataSource = null,
 }: {
   configured?: boolean
@@ -39,6 +40,7 @@ async function fixture({
   settings?: Record<string, unknown>
   resources?: any[]
   redmineProjectError?: string
+  resourceError?: string
   dataSource?: any
 } = {}) {
   const calls: Array<{ method: string; args: any[] }> = []
@@ -48,6 +50,7 @@ async function fixture({
     async validateCredentials(type: string, credentials: Record<string, string>) {
       calls.push({ method: 'validateCredentials', args: [type, { ...credentials }] })
       if (type === 'redmine') return
+      if (['postgres_dictionary', 'mysql_dictionary', 'postgres_database', 'mysql_database'].includes(type)) return
       if (credentials.access_token !== 'rotated-token') throw new Error('gitlab API /user: status 401')
     },
     async validateConnection(id: string) {
@@ -66,6 +69,9 @@ async function fixture({
       calls.push({ method: 'updateDataSource', args: [id, JSON.parse(JSON.stringify(data))] })
       // The main update endpoint deliberately preserves stored credentials.
     },
+    async triggerSync(id: string) {
+      calls.push({ method: 'triggerSync', args: [id] })
+    },
     async putDataSourceCredentials(id: string, credentials: Record<string, string>) {
       calls.push({ method: 'putDataSourceCredentials', args: [id, { ...credentials }] })
       storedToken = credentials.access_token
@@ -74,9 +80,14 @@ async function fixture({
       calls.push({ method: 'createDataSource', args: [JSON.parse(JSON.stringify(data))] })
       return { data: { id: 'source-temp' } }
     },
+    async previewDatabaseRows(id: string, ids: string[], settings: Record<string, unknown>) {
+      calls.push({ method: 'previewDatabaseRows', args: [id, [...ids], JSON.parse(JSON.stringify(settings))] })
+      return { data: { documents: [{ title: 'Ticket', markdown: '# Approved preview' }], truncated: false } }
+    },
     // Lazy picker: the first call lists roots, later calls list one level.
     async listResources(id: string, parentId?: string) {
       calls.push({ method: 'listResources', args: [id, parentId] })
+      if (resourceError) throw new Error(resourceError)
       return { data: resources.filter(r => (parentId ? r.parent_id === parentId : !r.parent_id)) }
     },
     async resolveResourceAncestors(id: string, ids: string[]) {
@@ -104,7 +115,7 @@ async function fixture({
       if (name === '@/api/datasource') return api
       return { default: {} }
     },
-    URL, console,
+    URL, TextEncoder, console,
   })
   const component = exports.default
   component.render = () => null
@@ -139,6 +150,315 @@ test('rotated GitLab credentials are tested without updating the saved data sour
     assert.equal(f.storedToken(), 'expired-token')
   } finally { f.close() }
 })
+
+for (const type of ['postgres_database', 'mysql_database']) {
+  test(`${type} requires row mappings and persists only selected approved tables`, async () => {
+    const resourceId = `${type === 'postgres_database' ? 'pgrow' : 'mysqlrow'}:support.tickets`
+    const f = await fixture({ create: true, resources: [{
+      external_id: resourceId, name: 'support.tickets', metadata: { columns: ['id', 'title', 'updated_at'] },
+    }] })
+    try {
+      f.vm.selectType(f.vm.connectorDefs.find((definition: any) => definition.type === type))
+      f.vm.form.config.credentials = {
+        host: '10.12.34.56', port: type === 'postgres_database' ? '5432' : '3306',
+        database: 'support', username: 'dictionary_user', password: 'fixture-password',
+      }
+      await nextTick()
+      await f.vm.nextStep()
+      assert.equal(f.vm.step, 2)
+      f.vm.selectedResourceIds = [resourceId]
+      await f.vm.nextStep()
+      assert.equal(f.vm.step, 2)
+      assert.ok(f.warnings.includes('datasource.database.invalidMapping'))
+      assert.deepEqual(Array.from(f.vm.mappingColumns(resourceId)), ['id', 'title', 'updated_at'])
+      f.vm.rowMappings[0].primary_key = 'id'
+      f.vm.rowMappings[0].updated_at = 'updated_at'
+      f.vm.setFieldSelected(f.vm.rowMappings[0], 'title', true)
+      f.vm.setFieldDescription(f.vm.rowMappings[0], 'title', 'Customer issue')
+      await f.vm.previewMappedRows()
+      assert.match(f.vm.previewOutput, /Approved preview/)
+      const preview = f.calls.find(call => call.method === 'previewDatabaseRows')!
+      assert.equal(preview.args[0], 'source-temp')
+      assert.equal(preview.args[2].mappings[0].body_template, 'title (Customer issue): {{.title}}')
+      assert.equal(f.calls.some(call => call.method === 'updateDataSource'), false)
+      await f.vm.nextStep()
+      assert.equal(f.vm.step, 3)
+      await f.vm.handleSubmit()
+      const saved = f.calls.find(call => call.method === 'updateDataSource')!.args[1]
+      assert.deepEqual(saved.config.credentials, {})
+      assert.equal(saved.sync_deletions, true)
+      assert.equal(saved.config.settings.mappings[0].primary_key, 'id')
+      assert.equal(saved.config.settings.mappings[0].body_template, 'title (Customer issue): {{.title}}')
+      assert.deepEqual(saved.config.settings.mappings[0].selected_columns, ['title'])
+      assert.deepEqual(saved.config.settings.mappings[0].column_descriptions, { title: 'Customer issue' })
+      f.vm.selectedResourceIds = []
+      f.vm.syncRowMappings()
+      assert.equal(f.vm.rowMappings.length, 0)
+    } finally { f.close() }
+  })
+}
+
+test('database query-only creation does not require mappings or trigger sync', async () => {
+  const id = 'pgrow:public.orders'
+  const f = await fixture({ create: true, resources: [{ external_id: id, name: 'public.orders', metadata: { columns: ['id'] } }] })
+  try {
+    f.vm.selectType(f.vm.selectableConnectorDefs.find((def: any) => def.type === 'database'))
+    f.vm.databaseSyncEnabled = false
+    f.vm.form.config.credentials = { host: '10.12.34.56', port: '5432', database: 'app', username: 'reader', password: 'fixture' }
+    await f.vm.nextStep()
+    f.vm.toggleResource(id)
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 3)
+    assert.equal(f.vm.drawerConfirmText, 'datasource.save')
+    assert.equal(f.vm.stepTitles[2], 'datasource.database.confirmationTitle')
+    await f.vm.handleSubmit()
+    const saved = f.calls.find(call => call.method === 'updateDataSource')!.args[1]
+    assert.equal(saved.sync_schedule, '')
+    assert.equal(saved.config.settings.query_enabled, true)
+    assert.equal(saved.config.settings.sync_enabled, false)
+    assert.deepEqual(saved.config.settings.query_resource_ids, [id])
+    assert.equal(f.calls.some(call => call.method === 'triggerSync'), false)
+  } finally { f.close() }
+})
+
+test('database usage scopes can be chosen independently', async () => {
+  const a = 'pgrow:public.orders'
+  const b = 'pgrow:public.articles'
+  const f = await fixture({ create: true, resources: [a, b].map(id => ({
+    external_id: id, name: id, metadata: { columns: ['id', 'title'] },
+  })) })
+  try {
+    f.vm.selectType(f.vm.selectableConnectorDefs.find((def: any) => def.type === 'database'))
+    f.vm.form.config.credentials = { host: '10.12.34.56', port: '5432', database: 'app', username: 'reader', password: 'fixture' }
+    await f.vm.nextStep()
+    f.vm.toggleResource(a)
+    f.vm.toggleResource(b)
+    f.vm.databaseQueryTables = [a]
+    f.vm.databaseSyncTables = [b]
+    f.vm.syncRowMappings()
+    f.vm.rowMappings[0].primary_key = 'id'
+    f.vm.setFieldSelected(f.vm.rowMappings[0], 'title', true)
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 3)
+    await f.vm.handleSubmit()
+    const saved = f.calls.find(call => call.method === 'updateDataSource')!.args[1]
+    assert.deepEqual(saved.config.settings.query_resource_ids, [a])
+    assert.deepEqual(saved.config.settings.sync_resource_ids, [b])
+    assert.deepEqual(saved.config.settings.mappings.map((m: any) => m.resource_id), [b])
+    assert.equal(f.calls.some(call => call.method === 'triggerSync'), true)
+  } finally { f.close() }
+})
+
+test('database field descriptions are validated and removed with deselected fields', async () => {
+  const id = 'pgrow:public.orders'
+  const f = await fixture({ create: true, resources: [{
+    external_id: id, name: 'public.orders',
+    metadata: { columns: ['id', 'title', 'password'], sensitive_columns: ['password'] },
+  }] })
+  try {
+    f.vm.selectType(f.vm.selectableConnectorDefs.find((def: any) => def.type === 'database'))
+    f.vm.form.config.credentials = { host: '10.12.34.56', port: '5432', database: 'app', username: 'reader', password: 'fixture' }
+    await f.vm.nextStep()
+    f.vm.toggleResource(id)
+    const mapping = f.vm.rowMappings[0]
+    mapping.primary_key = 'id'
+    f.vm.setFieldSelected(mapping, 'title', true)
+    assert.deepEqual(Array.from(f.vm.sensitiveColumns(id)), ['password'])
+    f.vm.setFieldDescription(mapping, 'title', '{{password}}')
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 2)
+    assert.ok(f.warnings.includes('datasource.database.invalidDescription'))
+    f.vm.setFieldDescription(mapping, 'title', '字'.repeat(342))
+    assert.equal(f.vm.validFieldDescriptions(), false)
+    f.vm.setFieldDescription(mapping, 'title', 'Issue title')
+    f.vm.setFieldSelected(mapping, 'title', false)
+    assert.deepEqual(Object.keys(mapping.column_descriptions), [])
+    assert.equal(mapping.body_template, '')
+  } finally { f.close() }
+})
+
+test('database field enum entries are validated, persisted, and removed on deselection', async () => {
+  const id = 'pgrow:public.orders'
+  const f = await fixture({ create: true, resources: [{
+    external_id: id, name: 'public.orders', metadata: { columns: ['id', 'status'] },
+  }] })
+  try {
+    f.vm.selectType(f.vm.selectableConnectorDefs.find((def: any) => def.type === 'database'))
+    f.vm.form.config.credentials = { host: '10.12.34.56', port: '5432', database: 'app', username: 'reader', password: 'fixture' }
+    await f.vm.nextStep()
+    f.vm.toggleResource(id)
+    const mapping = f.vm.rowMappings[0]
+    mapping.primary_key = 'id'
+    f.vm.setFieldSelected(mapping, 'status', true)
+    f.vm.addFieldEnum(mapping, 'status')
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 2)
+    assert.ok(f.warnings.includes('datasource.database.invalidEnums'))
+    mapping.column_enums.status[0] = { value: '0', label: 'Failed' }
+    f.vm.addFieldEnum(mapping, 'status')
+    mapping.column_enums.status[1] = { value: '0', label: 'Duplicate' }
+    assert.equal(f.vm.validFieldEnums(), false)
+    mapping.column_enums.status[1] = { value: '1', label: 'In progress' }
+    await f.vm.previewMappedRows()
+    const preview = f.calls.find(call => call.method === 'previewDatabaseRows')!
+    assert.deepEqual(preview.args[2].mappings[0].column_enums.status, [{ value: '0', label: 'Failed' }, { value: '1', label: 'In progress' }])
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 3)
+    await f.vm.handleSubmit()
+    const saved = f.calls.find(call => call.method === 'updateDataSource')!.args[1].config.settings.mappings[0]
+    assert.deepEqual(saved.column_enums.status, [{ value: '0', label: 'Failed' }, { value: '1', label: 'In progress' }])
+    f.vm.setFieldSelected(mapping, 'status', false)
+    assert.deepEqual(Object.keys(mapping.column_enums), [])
+  } finally { f.close() }
+})
+
+test('editing enum values does not mutate the existing data source', async () => {
+  const id = 'pgrow:public.orders'
+  const settings = { mappings: [{
+    resource_id: id, primary_key: 'id', title_template: '{{.id}}', body_template: '{{.status}}',
+    metadata_columns: [], selected_columns: ['status'], column_enums: { status: [{ value: '0', label: 'Failed' }] },
+  }] }
+  const f = await fixture({ type: 'postgres_database', settings, dataSource: {
+    id: 'existing', name: 'DB', type: 'postgres_database',
+    credentials: { credentials: { configured: true } }, config: { resource_ids: [id], settings },
+    sync_schedule: '0 0 */6 * * *', sync_mode: 'incremental', conflict_strategy: 'overwrite', sync_deletions: true,
+  } })
+  try {
+    f.vm.rowMappings[0].column_enums.status[0].label = 'Changed'
+    assert.equal(settings.mappings[0].column_enums.status[0].label, 'Failed')
+  } finally { f.close() }
+})
+
+test('editing database mappings does not mutate the saved source before submit', async () => {
+  const id = 'pgrow:public.orders'
+  const settings = { mappings: [{
+    resource_id: id, primary_key: 'id', title_template: '{{.id}}',
+    body_template: '{{.title}}', metadata_columns: ['id'],
+  }] }
+  const f = await fixture({ type: 'postgres_database', settings, dataSource: {
+    id: 'existing', name: 'DB', type: 'postgres_database',
+    credentials: { credentials: { configured: true } },
+    config: { resource_ids: [id], settings },
+    sync_schedule: '0 0 */6 * * *', sync_mode: 'incremental',
+    conflict_strategy: 'overwrite', sync_deletions: true,
+  } })
+  try {
+    assert.equal(f.vm.rowMappings[0].selected_columns, undefined)
+    f.vm.updateFieldMapping(f.vm.rowMappings[0])
+    assert.equal(f.vm.rowMappings[0].body_template, '{{.title}}')
+    f.vm.rowMappings[0].body_template = '{{.other}}'
+    f.vm.rowMappings[0].metadata_columns.push('other')
+    assert.equal(settings.mappings[0].body_template, '{{.title}}')
+    assert.deepEqual(settings.mappings[0].metadata_columns, ['id'])
+  } finally { f.close() }
+})
+
+test('switching a legacy template requires new fields and only changes the saved mapping on submit', async () => {
+  const id = 'pgrow:public.orders'
+  const settings = { mappings: [{
+    resource_id: id, primary_key: 'id', title_template: 'Order {{.id}}',
+    body_template: '# {{.title}}', metadata_columns: ['id'],
+  }] }
+  const f = await fixture({ type: 'postgres_database', settings, dataSource: {
+    id: 'existing', name: 'DB', type: 'postgres_database',
+    credentials: { credentials: { configured: true } },
+    config: { resource_ids: [id], settings },
+    sync_schedule: '0 0 */6 * * *', sync_mode: 'incremental',
+    conflict_strategy: 'overwrite', sync_deletions: true,
+  } })
+  try {
+    f.vm.step = 2
+    const mapping = f.vm.rowMappings[0]
+    f.vm.replaceLegacyMapping(mapping)
+    assert.deepEqual(Array.from(mapping.selected_columns), [])
+    assert.deepEqual(Array.from(mapping.metadata_columns), [])
+    assert.equal(mapping.body_template, '')
+    assert.equal(settings.mappings[0].body_template, '# {{.title}}')
+    assert.deepEqual(settings.mappings[0].metadata_columns, ['id'])
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 2)
+    assert.ok(f.warnings.includes('datasource.database.invalidMapping'))
+    f.vm.setFieldSelected(mapping, 'title', true)
+    f.vm.setFieldDescription(mapping, 'title', 'Order name')
+    f.vm.replaceLegacyMapping(mapping)
+    assert.equal(mapping.body_template, 'title (Order name): {{.title}}')
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 3)
+    await f.vm.handleSubmit()
+    const saved = f.calls.find(call => call.method === 'updateDataSource')!.args[1].config.settings.mappings[0]
+    assert.deepEqual(saved.selected_columns, ['title'])
+    assert.equal(saved.title_template, '{{.id}}')
+    assert.equal(saved.body_template, 'title (Order name): {{.title}}')
+    assert.deepEqual(saved.metadata_columns, [])
+    assert.equal(settings.mappings[0].title_template, 'Order {{.id}}')
+  } finally { f.close() }
+})
+
+for (const type of ['postgres_dictionary', 'mysql_dictionary']) {
+  test(`${type} creates a URL-allowlisted dictionary with no stale connector settings`, async () => {
+    const resourceId = `${type === 'postgres_dictionary' ? 'pgdict' : 'mysqldict'}:support.tickets`
+    const f = await fixture({ create: true, resources: [{ external_id: resourceId, name: 'support.tickets' }] })
+    try {
+      f.vm.form.config.settings = { projects: ['unrelated'] }
+      f.vm.form.sync_deletions = false
+      f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === type))
+      assert.deepEqual(Object.keys(f.vm.form.config.settings), [])
+      assert.equal(f.vm.form.sync_deletions, true)
+      f.vm.form.config.credentials = {
+        host: '10.12.34.56', port: type === 'postgres_dictionary' ? '5432' : '3306',
+        database: 'support', username: 'dictionary_user', password: 'fixture-password',
+      }
+      await nextTick()
+      await f.vm.nextStep()
+      assert.equal(f.vm.step, 2)
+      assert.deepEqual(f.calls.map(c => c.method), ['validateCredentials', 'createDataSource', 'listResources'])
+      assert.deepEqual(f.calls[1].args[0].config.credentials, {
+        host: '10.12.34.56', port: type === 'postgres_dictionary' ? '5432' : '3306',
+        database: 'support', username: 'dictionary_user', password: 'fixture-password',
+      })
+      assert.equal(f.calls[1].args[0].status, 'paused')
+      f.vm.selectedResourceIds = [resourceId]
+      await f.vm.nextStep()
+      await f.vm.handleSubmit()
+      const saved = f.calls.find(c => c.method === 'updateDataSource')!.args[1]
+      assert.deepEqual(saved.config.resource_ids, [resourceId])
+      assert.equal(saved.sync_deletions, true)
+      assert.deepEqual(saved.config.settings, {})
+    } finally { f.close() }
+  })
+
+  test(`${type} keeps the credential step when resources cannot be loaded`, async () => {
+    const f = await fixture({ create: true, resourceError: 'policy unavailable' })
+    try {
+      f.vm.selectType(f.vm.connectorDefs.find((def: any) => def.type === type))
+      f.vm.form.config.credentials = {
+        host: '10.12.34.56', port: type === 'postgres_dictionary' ? '5432' : '3306',
+        database: 'support', username: 'dictionary_user', password: 'fixture-password',
+      }
+      await nextTick()
+      await f.vm.nextStep()
+      assert.equal(f.vm.step, 1)
+      assert.equal(f.vm.loadingResources, false)
+    } finally { f.close() }
+  })
+
+  test(`${type} saves replacement credentials before listing approved resources`, async () => {
+    const f = await fixture({ type, settings: {} })
+    try {
+      f.vm.enterReplaceCredentials()
+      f.vm.form.config.credentials = {
+        host: '10.12.34.56', port: type === 'postgres_dictionary' ? '5432' : '3306',
+        database: 'support', username: 'dictionary_user', password: 'fixture-password',
+      }
+      await nextTick()
+      await f.vm.nextStep()
+      assert.equal(f.vm.step, 2)
+      assert.deepEqual(f.calls.map(c => c.method), ['validateCredentials', 'putDataSourceCredentials', 'listResources'])
+      assert.equal(f.vm.replaceCredentialsMode, false)
+      assert.deepEqual(Object.keys(f.vm.form.config.credentials), [])
+    } finally { f.close() }
+  })
+}
 
 test('Next tests the replacement and final save commits credentials before settings', async () => {
   const f = await fixture()
@@ -203,7 +523,7 @@ test('new GitLab data sources continue to test credentials without persistence',
   } finally { f.close() }
 })
 
-test('new data source choices omit retired connectors while existing ones remain editable', async () => {
+test('new data source choices expose one database entry while existing types remain editable', async () => {
   const f = await fixture({ create: true })
   try {
     const selectableTypes = f.vm.selectableConnectorDefs.map((def: any) => def.type)
@@ -211,11 +531,82 @@ test('new data source choices omit retired connectors while existing ones remain
     for (const hidden of ['lark', 'seafile', 'feishu_drive', 'lark_drive', 'notion', 'confluence']) {
       assert.equal(selectableTypes.includes(hidden), false, `${hidden} should be hidden`)
     }
-    // Redmine is surfaced first.
-    assert.equal(selectableTypes[0], 'redmine')
+    // Redmine is followed by the unified database entry, not four engine/mode variants.
+    assert.deepEqual(Array.from(selectableTypes.slice(0, 2)), ['redmine', 'database'])
+    for (const hidden of ['postgres_database', 'mysql_database', 'postgres_dictionary', 'mysql_dictionary']) {
+      assert.equal(selectableTypes.includes(hidden), false)
+    }
     // Existing sources of retired types remain editable (def still present).
     assert.ok(f.vm.connectorDefs.find((def: any) => def.type === 'seafile'))
     assert.ok(f.vm.connectorDefs.find((def: any) => def.type === 'notion'))
+  } finally { f.close() }
+})
+
+test('database engine and sync mode share the first connection step and submit allowlisted fields', async () => {
+  const f = await fixture({ create: true })
+  try {
+    f.vm.selectType(f.vm.selectableConnectorDefs.find((def: any) => def.type === 'database'))
+    assert.equal(f.vm.isUnifiedDatabase, true)
+    assert.equal(f.vm.step, 1)
+    assert.equal(f.vm.form.type, 'postgres_database')
+    assert.equal(f.vm.stepTitles[0], 'datasource.database.connectionTitle')
+    f.vm.databaseEngine = 'mysql'
+    await f.vm.updateUnifiedDatabaseType()
+    assert.equal(f.vm.form.type, 'mysql_database')
+    assert.equal(f.vm.form.config.credentials.port, '3306')
+    f.vm.databaseMode = 'dictionary'
+    await f.vm.updateUnifiedDatabaseType()
+    assert.equal(f.vm.form.type, 'mysql_dictionary')
+    assert.equal(f.vm.form.config.credentials.port, '3306')
+    f.vm.form.config.credentials = {
+      host: '172.21.84.172', port: '3306', database: 'aimlink',
+      username: 'mindbuild_reader', password: 'fixture-password',
+    }
+    await nextTick()
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 2)
+    const validation = f.calls.find(call => call.method === 'validateCredentials')!
+    assert.equal(validation.args[0], 'mysql_dictionary')
+    assert.deepEqual(JSON.parse(JSON.stringify(validation.args[1])), {
+      host: '172.21.84.172', port: '3306', database: 'aimlink',
+      username: 'mindbuild_reader', password: 'fixture-password',
+    })
+    const created = f.calls.find(call => call.method === 'createDataSource')!
+    assert.equal(created.args[0].type, 'mysql_dictionary')
+    assert.deepEqual(created.args[0].config.credentials, validation.args[1])
+  } finally { f.close() }
+})
+
+test('existing database sources use the unified engine view and accept direct allowlisted credential replacement', async () => {
+  const f = await fixture({
+    type: 'mysql_database',
+    settings: { mappings: [] },
+    dataSource: {
+      id: 'existing-database', name: 'Existing database', type: 'mysql_database',
+      credentials: { credentials: { configured: true } },
+      config: { resource_ids: [], settings: { mappings: [] } },
+      sync_schedule: '0 0 */6 * * *', sync_mode: 'incremental',
+      conflict_strategy: 'overwrite', sync_deletions: true,
+    },
+  })
+  try {
+    assert.equal(f.vm.isUnifiedDatabase, true)
+    assert.equal(f.vm.databaseEngine, 'mysql')
+    assert.equal(f.vm.databaseMode, 'rows')
+    assert.equal(f.vm.credentialsInputVisible, false)
+    f.vm.enterReplaceCredentials()
+    f.vm.form.config.credentials = {
+      host: '172.21.84.172', port: '3306', database: 'aimlink',
+      username: 'mindbuild_reader', password: 'rotated-db-password',
+    }
+    await nextTick()
+    await f.vm.nextStep()
+    const saved = f.calls.find(call => call.method === 'putDataSourceCredentials')!
+    assert.deepEqual(JSON.parse(JSON.stringify(saved.args[1])), {
+      host: '172.21.84.172', port: '3306', database: 'aimlink',
+      username: 'mindbuild_reader', password: 'rotated-db-password',
+    })
+    assert.equal(f.vm.step, 2)
   } finally { f.close() }
 })
 

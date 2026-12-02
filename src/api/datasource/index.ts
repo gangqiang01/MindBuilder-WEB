@@ -116,6 +116,20 @@ export function validateConnection(id: string) {
   return post(`/api/v1/datasource/${id}/validate`, {})
 }
 
+export function queryDatabaseSource(id: string, sql: string, question: string) {
+  return post(`/api/v1/datasource/${encodeURIComponent(id)}/query`, { sql, question }, { timeout: 20000 })
+}
+
+export function generateDatabaseSQL(id: string, question: string) {
+  return post(`/api/v1/datasource/${encodeURIComponent(id)}/generate-sql`, { question }, { timeout: 100000 })
+}
+
+export function previewDatabaseRows(id: string, resourceIds: string[], settings: Record<string, unknown>) {
+  return post(`/api/v1/datasource/${encodeURIComponent(id)}/preview`, {
+    resource_ids: resourceIds, settings,
+  }, { timeout: 20000 })
+}
+
 // Validate credentials without persisting (during creation or credential replacement).
 export function validateCredentials(type: string, credentials: Record<string, any>) {
   return post('/api/v1/datasource/validate-credentials', { type, credentials })

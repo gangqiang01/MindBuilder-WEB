@@ -20,6 +20,14 @@
         <AgentEmbedChannelPanel v-model:filter-agent-id="filterAgentId" />
       </div>
 
+      <div v-if="tab === 'api'" class="section">
+        <div class="section-header">
+          <h2>{{ $t('integrations.api.title') }}</h2>
+          <p class="section-description">{{ $t('integrations.api.subtitle') }}</p>
+        </div>
+        <ApiIntegrationSettings />
+      </div>
+
       <div v-if="tab === 'mcpserver'" class="section">
         <div class="section-header">
           <h2>{{ $t('integrations.mcpserver.title') }}</h2>
@@ -36,6 +44,7 @@ import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import IMChannelPanel from '@/components/IMChannelPanel.vue'
 import AgentEmbedChannelPanel from '@/components/AgentEmbedChannelPanel.vue'
+import ApiIntegrationSettings from '@/views/integrations/ApiIntegrationSettings.vue'
 import McpServerIntegrationSettings from '@/views/integrations/McpServerIntegrationSettings.vue'
 import type { IntegrationTab } from '@/config/integrations'
 import { docsUrl } from '@/utils/docsUrl'

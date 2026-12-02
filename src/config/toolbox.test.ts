@@ -11,7 +11,10 @@ import {
   isToolboxSection,
   toolboxLocation,
 } from './toolbox'
+import enUS from '../i18n/locales/en-US'
+import jaJP from '../i18n/locales/ja-JP'
 import zhCN from '../i18n/locales/zh-CN'
+import zhTW from '../i18n/locales/zh-TW'
 
 const roles = ['viewer', 'contributor', 'admin', 'owner']
 const access = (role: string | null, unsupported: string[] = [], superuser = false) => ({
@@ -35,6 +38,14 @@ test('toolbox contains only the agreed tools; infrastructure and secrets stay in
     assert.equal(isToolboxSection(key), false)
   }
   assert.equal(isToolboxSection('browserconnection'), true)
+})
+
+test('toolbox description is translated in every supported locale', () => {
+  for (const locale of [zhCN, zhTW, enUS, jaJP]) {
+    assert.equal(typeof locale.toolbox.description, 'string')
+    assert.notEqual(locale.toolbox.description, 'toolbox.description')
+    assert.ok(locale.toolbox.description.length > 0)
+  }
 })
 
 test('toolbox preserves role and deployment gates, including workspace switches', () => {
