@@ -198,7 +198,7 @@ for (const type of ['postgres_database', 'mysql_database']) {
   })
 }
 
-test('database query-only creation does not require mappings or trigger sync', async () => {
+test('database query-only creation saves business semantics without sync templates or sync execution', async () => {
   const id = 'pgrow:public.orders'
   const f = await fixture({ create: true, resources: [{ external_id: id, name: 'public.orders', metadata: { columns: ['id'] } }] })
   try {
@@ -207,6 +207,11 @@ test('database query-only creation does not require mappings or trigger sync', a
     f.vm.form.config.credentials = { host: '10.12.34.56', port: '5432', database: 'app', username: 'reader', password: 'fixture' }
     await f.vm.nextStep()
     f.vm.toggleResource(id)
+    const mapping = f.vm.queryMappings[0]
+    mapping.description = 'Customer orders'
+    mapping.column_descriptions.id = 'Business order number'
+    f.vm.addFieldEnum(mapping, 'id')
+    mapping.column_enums.id[0] = { value: '0', label: 'Pending' }
     await f.vm.nextStep()
     assert.equal(f.vm.step, 3)
     assert.equal(f.vm.drawerConfirmText, 'datasource.save')
@@ -217,7 +222,47 @@ test('database query-only creation does not require mappings or trigger sync', a
     assert.equal(saved.config.settings.query_enabled, true)
     assert.equal(saved.config.settings.sync_enabled, false)
     assert.deepEqual(saved.config.settings.query_resource_ids, [id])
+    assert.deepEqual(saved.config.settings.query_mappings, [{
+      resource_id: id, description: 'Customer orders',
+      column_descriptions: { id: 'Business order number' },
+      column_enums: { id: [{ value: '0', label: 'Pending' }] },
+    }])
     assert.equal(f.calls.some(call => call.method === 'triggerSync'), false)
+    f.vm.selectedResourceIds = []
+    f.vm.syncRowMappings()
+    assert.equal(f.vm.queryMappings.length, 0)
+  } finally { f.close() }
+})
+
+test('query-only semantics validate before saving and never mutate the original source', async () => {
+  const id = 'pgrow:public.orders'
+  const original = {
+    resource_id: id, description: 'Orders', column_descriptions: { status: 'Order status' },
+    column_enums: { status: [{ value: '0', label: 'Pending' }] },
+  }
+  const f = await fixture({ dataSource: {
+    id: 'source-one', name: 'Orders', type: 'postgres_database', credentials: { credentials: { configured: true } },
+    config: { resource_ids: [id], settings: { query_enabled: true, sync_enabled: false, query_mappings: [original] } },
+  }, resources: [{ external_id: id, name: 'public.orders', metadata: { columns: ['status'] } }] })
+  try {
+    await f.vm.nextStep()
+    const mapping = f.vm.queryMappings[0]
+    mapping.description = '{{invalid}}'
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 2)
+    assert.ok(f.warnings.includes('datasource.database.invalidDescription'))
+    mapping.description = 'Current orders'
+    mapping.column_descriptions.status = 'Current status'
+    mapping.column_enums.status[0].label = ''
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 2)
+    assert.ok(f.warnings.includes('datasource.database.invalidEnums'))
+    mapping.column_enums.status[0].label = 'Changed'
+    await f.vm.nextStep()
+    assert.equal(f.vm.step, 3)
+    assert.equal(original.description, 'Orders')
+    assert.equal(original.column_descriptions.status, 'Order status')
+    assert.equal(original.column_enums.status[0].label, 'Pending')
   } finally { f.close() }
 })
 

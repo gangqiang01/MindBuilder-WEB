@@ -242,6 +242,15 @@ interface DatabaseRowMapping {
 const rowMappings = computed<DatabaseRowMapping[]>(() =>
   Array.isArray(form.value.config.settings.mappings) ? form.value.config.settings.mappings : [],
 )
+interface DatabaseQueryMapping {
+  resource_id: string
+  description: string
+  column_descriptions: Record<string, string>
+  column_enums: Record<string, { value: string; label: string }[]>
+}
+const queryMappings = computed<DatabaseQueryMapping[]>(() =>
+  Array.isArray(form.value.config.settings.query_mappings) ? form.value.config.settings.query_mappings : [],
+)
 const previewOutput = ref('')
 const previewBusy = ref(false)
 
@@ -328,18 +337,20 @@ function setFieldDescription(mapping: DatabaseRowMapping, name: string, value: s
 }
 
 function validFieldDescriptions(): boolean {
-  return rowMappings.value.every(mapping =>
+  const valid = (value: string) => new TextEncoder().encode(value).length <= 1024 && !value.includes('{{') && !value.includes('}}')
+  return queryMappings.value.every(mapping => valid(mapping.description || '')) &&
+    [...rowMappings.value, ...queryMappings.value].every(mapping =>
     Object.values(mapping.column_descriptions || {}).every(value =>
-      new TextEncoder().encode(value).length <= 1024 && !value.includes('{{') && !value.includes('}}')))
+      valid(value)))
 }
 
-function addFieldEnum(mapping: DatabaseRowMapping, name: string) {
+function addFieldEnum(mapping: Pick<DatabaseRowMapping, 'column_enums'>, name: string) {
   const entries = mapping.column_enums?.[name] || []
   if (entries.length >= 100) return
   mapping.column_enums = { ...mapping.column_enums, [name]: [...entries, { value: '', label: '' }] }
 }
 
-function removeFieldEnum(mapping: DatabaseRowMapping, name: string, index: number) {
+function removeFieldEnum(mapping: Pick<DatabaseRowMapping, 'column_enums'>, name: string, index: number) {
   const entries = (mapping.column_enums?.[name] || []).filter((_, i) => i !== index)
   const enums = { ...mapping.column_enums }
   if (entries.length) enums[name] = entries
@@ -349,7 +360,7 @@ function removeFieldEnum(mapping: DatabaseRowMapping, name: string, index: numbe
 
 function validFieldEnums(): boolean {
   const bytes = (value: string) => new TextEncoder().encode(value).length
-  return rowMappings.value.every(mapping =>
+  return [...rowMappings.value, ...queryMappings.value].every(mapping =>
     Object.values(mapping.column_enums || {}).every(entries => {
       const seen = new Set<string>()
       return entries.length <= 100 && entries.every(({ value, label }) => {
@@ -369,12 +380,20 @@ function syncRowMappings() {
   databaseSyncTables.value = [...databaseSyncTables.value.filter(id => selected.has(id)), ...added]
   trackedDatabaseTables.value = [...selectedResourceIds.value]
   const existing = new Map(rowMappings.value.map(mapping => [mapping.resource_id, mapping]))
+  const existingQueries = new Map(queryMappings.value.map(mapping => [mapping.resource_id, mapping]))
   form.value.config.settings = {
     ...form.value.config.settings,
     query_enabled: databaseQueryEnabled.value,
     sync_enabled: databaseSyncEnabled.value,
     query_resource_ids: [...databaseQueryTables.value],
     sync_resource_ids: [...databaseSyncTables.value],
+    query_mappings: databaseQueryTables.value.map(id => existingQueries.get(id) || {
+      resource_id: id, description: '',
+      column_descriptions: { ...(existing.get(id)?.column_descriptions || {}) },
+      column_enums: Object.fromEntries(Object.entries(existing.get(id)?.column_enums || {}).map(
+        ([name, entries]) => [name, entries.map(entry => ({ ...entry }))],
+      )),
+    }),
     mappings: databaseSyncTables.value.map(id => existing.get(id) || {
       resource_id: id, primary_key: '', updated_at: '', deleted_column: '',
       title_template: '', body_template: '', metadata_columns: [], selected_columns: [], column_descriptions: {}, column_enums: {},
@@ -1174,6 +1193,16 @@ watch(visible, async (v) => {
     selectedResourceIds.value = form.value.config?.resource_ids || []
     if (isDatabaseRows(form.value.type)) {
       const settings = form.value.config.settings
+      if (Array.isArray(settings.query_mappings)) {
+        settings.query_mappings = settings.query_mappings.map((mapping: DatabaseQueryMapping) => ({
+          ...mapping,
+          description: mapping.description || '',
+          column_descriptions: { ...(mapping.column_descriptions || {}) },
+          column_enums: Object.fromEntries(Object.entries(mapping.column_enums || {}).map(
+            ([name, entries]) => [name, entries.map(entry => ({ ...entry }))],
+          )),
+        }))
+      }
       if (Array.isArray(settings.mappings)) {
         settings.mappings = settings.mappings.map((mapping: DatabaseRowMapping) => ({
           ...mapping,
@@ -1661,11 +1690,11 @@ async function nextStep() {
       MessagePlugin.warning(t('datasource.database.invalidMapping'))
       return
     }
-    if (databaseSyncEnabled.value && !validFieldDescriptions()) {
+    if (!validFieldDescriptions()) {
       MessagePlugin.warning(t('datasource.database.invalidDescription'))
       return
     }
-    if (databaseSyncEnabled.value && !validFieldEnums()) {
+    if (!validFieldEnums()) {
       MessagePlugin.warning(t('datasource.database.invalidEnums'))
       return
     }
@@ -2613,6 +2642,29 @@ const drawerConfirmText = computed(() => {
           <t-select v-model="databaseSyncTables" multiple @change="syncRowMappings">
             <t-option v-for="id in selectedResourceIds" :key="id" :value="id" :label="resources.find(resource => resource.external_id === id)?.name || id" />
           </t-select>
+        </div>
+      </section>
+      <section v-if="isDatabaseRows(form.type) && databaseQueryEnabled && queryMappings.length" class="setting-drawer__section">
+        <h4>{{ t('datasource.database.querySemantics') }}</h4>
+        <p class="form-desc">{{ t('datasource.database.querySemanticsHint') }}</p>
+        <div v-for="mapping in queryMappings" :key="mapping.resource_id" class="form-item">
+          <strong>{{ resources.find(resource => resource.external_id === mapping.resource_id)?.name || mapping.resource_id }}</strong>
+          <t-input v-model="mapping.description" :maxlength="1024" :placeholder="t('datasource.database.tableDescription')" />
+          <div v-for="column in mappingColumns(mapping.resource_id)" :key="column">
+            <div class="db-field-row">
+              <span>{{ column }}</span>
+              <span v-if="sensitiveColumns(mapping.resource_id).includes(column)" class="form-desc">{{ t('datasource.database.autoSensitive') }}</span>
+              <t-input v-else v-model="mapping.column_descriptions[column]" :maxlength="1024" :placeholder="t('datasource.database.fieldDescription')" />
+            </div>
+            <div v-if="!sensitiveColumns(mapping.resource_id).includes(column)" class="db-field-enums">
+              <div v-for="(entry, index) in mapping.column_enums[column] || []" :key="index" class="db-field-row">
+                <t-input v-model="entry.value" :aria-label="t('datasource.database.enumValue')" :placeholder="t('datasource.database.enumValue')" />
+                <t-input v-model="entry.label" :aria-label="t('datasource.database.enumLabel')" :placeholder="t('datasource.database.enumLabel')" />
+                <t-button variant="text" @click="removeFieldEnum(mapping, column, index)">{{ t('datasource.database.removeEnum') }}</t-button>
+              </div>
+              <t-button variant="text" size="small" :disabled="(mapping.column_enums[column]?.length || 0) >= 100" @click="addFieldEnum(mapping, column)">{{ t('datasource.database.addEnum') }}</t-button>
+            </div>
+          </div>
         </div>
       </section>
       <section v-if="isDatabaseRows(form.type) && databaseSyncEnabled && rowMappings.length" class="setting-drawer__section">
