@@ -16,7 +16,7 @@ const script = compileScript(descriptor, { id: 'mcp-dialog-test' }).content
   .replace('return __returned__', '__expose(__returned__); return __returned__')
 const compiled = ts.transpileModule(script, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 
-function fixture(generate: () => Promise<string> = async () => 'Query logs by module and time.', initialStep: 0 | 1 = 0, oauthApi: Record<string, unknown> = {}, authType = '') {
+function fixture(generate: () => Promise<string> = async () => 'Query logs by module and time.', initialStep: 0 | 1 = 0, oauthApi: Record<string, unknown> = {}, authType = '', mode: 'add' | 'edit' = 'edit') {
   const updates: Array<{ id: string; data: Record<string, unknown> }> = []
   const warnings: string[] = []
   const successes: string[] = []
@@ -24,7 +24,7 @@ function fixture(generate: () => Promise<string> = async () => 'Query logs by mo
   const timers = new Map<number, () => Promise<void>>()
   const popups: Array<{ closed: boolean; close: () => void }> = []
   let nextTimer = 0
-  const props = reactive({ visible: true, service: { id: 'one', name: 'Logs', description: 'Legacy usage', transport_type: 'sse', url: 'https://example.com/mcp', auth_config: { auth_type: authType } }, mode: 'edit', initialStep })
+  const props = reactive({ visible: true, service: { id: 'one', name: 'Logs', description: 'Legacy usage', transport_type: 'sse', url: 'https://example.com/mcp', auth_config: { auth_type: authType } }, mode, initialStep })
   const exports: any = {}
   runInNewContext(compiled, {
     exports,
@@ -67,7 +67,7 @@ function fixture(generate: () => Promise<string> = async () => 'Query logs by mo
     parentNode: () => null, nextSibling: () => null,
   })
   const instance = ref<any>()
-  const app = renderer.createApp({ render: () => h(component, { ...props, ref: instance }) })
+  const app = renderer.createApp({ render: () => h(component, { ...props, service: props.mode === 'add' ? null : props.service, ref: instance }) })
   app.mount({})
   let mounted = true
   return { vm: instance.value, props, updates, warnings, successes, errors, timers, popups, close: () => { if (mounted) { mounted = false; app.unmount() } } }
@@ -126,6 +126,54 @@ test('connection save omits usage instructions so new services can sync tools fi
     assert.equal('description' in body, false)
     assert.equal(body.url, 'https://example.com/mcp')
   } finally { f.close() }
+})
+
+test('creating and editing connections show the backend SSRF reason and allowlist guidance', async () => {
+  const message = 'MCP service URL 未通过安全校验，请在系统设置页配置SSRF白名单'
+  const failure = { status: 400, success: false, message, error: { code: 1000, message, details: null } }
+  for (const mode of ['add', 'edit'] as const) {
+    const calls: string[] = []
+    const f = fixture(undefined, 0, {
+      createMCPService: async () => { calls.push('create'); throw failure },
+      updateMCPService: async () => { calls.push('update'); throw failure },
+    }, '', mode)
+    try {
+      if (mode === 'add') {
+        f.vm.formData.name = 'idesign'
+        f.vm.formData.url = 'https://cesindex.advantech.com:2434/mcp'
+      }
+      f.vm.formRef = { validate: async () => true }
+      await f.vm.handleNext()
+      assert.deepEqual(calls, [mode === 'add' ? 'create' : 'update'])
+      assert.deepEqual(f.errors, [message])
+      assert.deepEqual(f.successes, [])
+      assert.equal(f.vm.step, 0)
+      assert.equal(f.vm.submitting, false)
+      assert.equal(f.vm.dialogVisible, true)
+    } finally { f.close() }
+  }
+})
+
+test('final save preserves meaningful errors and falls back only when no message is available', async () => {
+  for (const failure of [
+    new Error('MCP service permission denied'),
+    { message: '请求超时，请稍后重试' },
+    { message: '' }, { message: ' \n ' }, { message: 1000 }, {}, null,
+  ]) {
+    const f = fixture(undefined, 1, { updateMCPService: async () => { throw failure } })
+    try {
+      f.vm.toolsSynced = true
+      await f.vm.handleSubmit()
+      const message = failure?.message
+      assert.deepEqual(f.errors, [
+        typeof message === 'string' && message.trim() ? message : 'mcpServiceDialog.toasts.updateFailed',
+      ])
+      assert.deepEqual(f.successes, [])
+      assert.equal(f.vm.submitting, false)
+      assert.equal(f.vm.dialogVisible, true)
+      assert.equal(f.vm.formData.usage_instructions, 'Legacy usage')
+    } finally { f.close() }
+  }
 })
 
 test('AI generation needs synced tools and fills the editor without saving', async () => {

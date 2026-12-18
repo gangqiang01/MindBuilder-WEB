@@ -1006,6 +1006,14 @@ function buildPayload(asCreate: boolean): Partial<MCPService> {
   return data
 }
 
+function saveErrorMessage(error: unknown): string {
+  if (error !== null && typeof error === 'object' && 'message' in error
+    && typeof error.message === 'string' && error.message.trim()) {
+    return error.message
+  }
+  return t('mcpServiceDialog.toasts.updateFailed')
+}
+
 async function saveConnection(): Promise<MCPService | null> {
   if (submitting.value) return null
   const valid = await formRef.value?.validate()
@@ -1021,7 +1029,7 @@ async function saveConnection(): Promise<MCPService | null> {
     emit('created', saved)
     return saved
   } catch (error) {
-    MessagePlugin.error(t('mcpServiceDialog.toasts.updateFailed'))
+    MessagePlugin.error(saveErrorMessage(error))
     return null
   } finally { submitting.value = false }
 }
@@ -1069,7 +1077,7 @@ const handleSubmit = async () => {
     await updateMCPService(id, { usage_instructions: instructions })
     MessagePlugin.success(t('mcpServiceDialog.toasts.updated'))
     emit('success')
-  } catch (error) { MessagePlugin.error(t('mcpServiceDialog.toasts.updateFailed')) }
+  } catch (error) { MessagePlugin.error(saveErrorMessage(error)) }
   finally { submitting.value = false }
 }
 
